@@ -1,0 +1,814 @@
+openapi: 3.0.3
+info:
+  title: adidas Japan Men's Product Crawler API Documentation
+  version: 1.0.0
+  description: |
+    OpenAPI 3.0 (Swagger) specification covering two API surfaces used in this project:
+
+    1. **Crawler Observability API** (served locally by `./bin/crawler` when started with `-metrics-addr`, e.g. `127.0.0.1:9090`):
+       - `GET /healthz` — JSON liveness check
+       - `GET /metrics` — Prometheus exposition metrics (lock-free atomic counters + non-STW `runtime/metrics`)
+
+    2. **Upstream `www.adidas.jp` JSON APIs** (external read-only storefront endpoints **consumed** by the Go crawler in `-mode http` and captured in JSONL for `-mode replay` — **not** served by this binary):
+       - Taxonomy search, product details, size/stock availability, size charts (garment-measurement + size-guide), CTL/YMAL recommendations, review statistics, and paginated reviews.
+
+       > **Note:** Raw non-browser HTTP requests to `https://www.adidas.jp` may receive an HTTP `403` Akamai Bot Manager interstitial. This repository intentionally contains no TLS spoofing or anti-bot bypass logic.
+
+servers:
+  - url: http://127.0.0.1:9090
+    description: Local Crawler Observability Server (enabled via -metrics-addr)
+  - url: https://www.adidas.jp
+    description: Upstream adidas Japan Storefront (external read-only APIs consumed by crawler)
+
+tags:
+  - name: Observability
+    description: Local HTTP endpoints served by the Go crawler binary (`internal/pipeline/metrics.go`).
+  - name: Upstream - adidas.jp API
+    description: External storefront JSON endpoints consumed by the Go crawler (`internal/adidas/endpoints.go`).
+
+paths:
+  /healthz:
+    get:
+      tags:
+        - Observability
+      summary: Liveness health check
+      description: Returns `200 OK` while the crawler process and metrics HTTP server are alive.
+      operationId: getHealthz
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              example:
+                status: ok
+
+  /metrics:
+    get:
+      tags:
+        - Observability
+      summary: Prometheus operational metrics
+      description: |
+        Returns crawl progress, resilience counters, HTTP telemetry, and non-STW Go runtime memory/goroutine gauges
+        in Prometheus text exposition format (`text/plain; version=0.0.4`).
+      operationId: getMetrics
+      responses:
+        "200":
+          description: Prometheus metrics payload
+          content:
+            text/plain; version=0.0.4:
+              schema:
+                type: string
+              example: |
+                crawler_products_discovered_total 237
+                crawler_products_deduplicated_total 0
+                crawler_products_completed_total 237
+                crawler_products_failed_retryable_total 0
+                crawler_products_failed_permanent_total 0
+                crawler_products_manual_review_total 0
+                crawler_skipped_lines_total 0
+                crawler_http_requests_total 0
+                crawler_http_retries_total 0
+                crawler_circuit_trips_total 0
+                crawler_rate_limited_total 0
+                crawler_waf_blocked_total 0
+                crawler_bytes_received_total 0
+                crawler_heap_alloc_bytes 1517632
+                crawler_gc_cycles_total 0
+                crawler_goroutines 3
+
+  /api/search/tf/taxonomy:
+    get:
+      tags:
+        - Upstream - adidas.jp API
+      summary: Paginated catalog taxonomy listing (discovery)
+      description: |
+        External `www.adidas.jp` endpoint used to discover men's product seeds (`productId`, `modelId`,
+        breadcrumbs, pricing, technologies, and basic availability).
+      operationId: getUpstreamTaxonomy
+      servers:
+        - url: https://www.adidas.jp
+      parameters:
+        - name: query
+          in: query
+          required: true
+          description: URL-encoded Japanese taxonomy query string (e.g. `メンズ-ウェア・服`).
+          schema:
+            type: string
+            example: メンズ-ウェア・服
+        - name: start
+          in: query
+          required: false
+          description: Zero-based pagination offset (non-negative).
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        "200":
+          description: Taxonomy listing page
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaxonomyResponse"
+        "403":
+          description: Blocked by upstream WAF / Akamai Bot Manager (`BLOCKED_WAF` — no blind retry)
+        "429":
+          description: Upstream rate limit (`RATE_LIMITED` — honors `Retry-After` + jittered cooldown)
+        "503":
+          description: Transient upstream failure (`RETRYABLE` — bounded exponential backoff with equal jitter)
+
+  /gw/prd/details/{productId}/detail:
+    get:
+      tags:
+        - Upstream - adidas.jp API
+      summary: Product detail metadata
+      description: Fetches full product metadata, descriptions, pricing, media gallery, model fit info, and care instructions.
+      operationId: getUpstreamProductDetail
+      servers:
+        - url: https://www.adidas.jp
+      parameters:
+        - $ref: "#/components/parameters/ProductId"
+      responses:
+        "200":
+          description: Product detail JSON
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DetailResponse"
+        "403":
+          description: Blocked by upstream WAF (`BLOCKED_WAF`)
+        "404":
+          description: Product not found (`NOT_FOUND`)
+        "429":
+          description: Rate limited (`RATE_LIMITED`)
+
+  /api/products/{productId}/availability:
+    get:
+      tags:
+        - Upstream - adidas.jp API
+      summary: Size-level stock availability
+      description: Returns overall availability status and per-SKU stock counts. Unreleased `PREVIEW` items are excluded from in-stock size lists.
+      operationId: getUpstreamAvailability
+      servers:
+        - url: https://www.adidas.jp
+      parameters:
+        - $ref: "#/components/parameters/ProductId"
+      responses:
+        "200":
+          description: Availability JSON
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AvailabilityResponse"
+        "404":
+          description: Availability record not found
+
+  /size-chart/api/size-chart/{sizeChartId}:
+    get:
+      tags:
+        - Upstream - adidas.jp API
+      summary: Garment measurement & reference size chart tables
+      description: |
+        Returns **both** product-specific `garment-measurement` (`実寸サイズ`, populated when `productId` is supplied)
+        and matching reference `size-guide` (`メンズ参考サイズ`) tables. Footwear returns `size-chart-NA`.
+      operationId: getUpstreamSizeChart
+      servers:
+        - url: https://www.adidas.jp
+      parameters:
+        - name: sizeChartId
+          in: path
+          required: true
+          description: Validated chart ID matching `^size-chart-[A-Za-z0-9_-]{1,40}$` (no `..`).
+          schema:
+            type: string
+            pattern: "^size-chart-[A-Za-z0-9_-]{1,40}$"
+            example: size-chart-size-m_tops
+        - name: locale
+          in: query
+          required: false
+          schema:
+            type: string
+            default: ja_JP
+        - name: productId
+          in: query
+          required: false
+          description: Product ID used to include exact garment-measurement rows.
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9_-]{3,20}$"
+            example: HB9386
+      responses:
+        "200":
+          description: Size chart sections payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SizeChartResponse"
+        "404":
+          description: Size chart unavailable
+
+  /gw/prd/recommendations/products/{productId}/ctl,ymal:
+    get:
+      tags:
+        - Upstream - adidas.jp API
+      summary: Coordinated (Complete The Look) & YMAL recommendations
+      description: Returns recommended products. Only items with `rec_type == "ctl"` are exported to the `CoordinatedProducts` sheet.
+      operationId: getUpstreamRecommendations
+      servers:
+        - url: https://www.adidas.jp
+      parameters:
+        - $ref: "#/components/parameters/ProductId"
+        - name: product_limit_min
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 2
+        - name: product_limit_max
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 52
+      responses:
+        "200":
+          description: Recommendations payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RecommendationsResponse"
+
+  /gw/prd/reviews/{productId}/statistics/{modelNumber}:
+    get:
+      tags:
+        - Upstream - adidas.jp API
+      summary: Aggregate review ratings & sub-ratings
+      description: Returns total review count, average rating, recommendation counts, and `ratings_averages` (`Fit`/`Size`/`Length`/`Width`/`Comfort`/`Quality`).
+      operationId: getUpstreamReviewStats
+      servers:
+        - url: https://www.adidas.jp
+      parameters:
+        - $ref: "#/components/parameters/ProductId"
+        - $ref: "#/components/parameters/ModelNumber"
+      responses:
+        "200":
+          description: Review statistics payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReviewStatsResponse"
+
+  /api/models/{modelNumber}/reviews:
+    get:
+      tags:
+        - Upstream - adidas.jp API
+      summary: Paginated individual reviews & AI review summary
+      description: |
+        Fetches newest individual reviews shared across colorways of a `modelNumber`, plus `reviewSummaries.summary`
+        when available. The crawler queries `ja_JP` first and falls back to `en_US` (`includeLocales=en*`) when
+        `total_review_count > 0` and `ja_JP` returns 0 reviews.
+      operationId: getUpstreamReviews
+      servers:
+        - url: https://www.adidas.jp
+      parameters:
+        - $ref: "#/components/parameters/ModelNumber"
+        - name: limit
+          in: query
+          required: false
+          description: Page size (live HTTP crawler defaults to ReviewsPerPage=20; replay snapshot captured 10/product)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: sort
+          in: query
+          required: false
+          schema:
+            type: string
+            default: newest
+        - name: ratings
+          in: query
+          required: false
+          schema:
+            type: string
+            default: ""
+        - name: includeLocales
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["ja*", "en*"]
+            default: "ja*"
+        - name: bazaarVoiceLocale
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [ja_JP, en_US]
+            default: ja_JP
+      responses:
+        "200":
+          description: Paginated reviews payload
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReviewsResponse"
+
+components:
+  parameters:
+    ProductId:
+      name: productId
+      in: path
+      required: true
+      description: Validated adidas product ID matching `^[A-Za-z0-9_-]{3,20}$`.
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9_-]{3,20}$"
+        example: HB9386
+    ModelNumber:
+      name: modelNumber
+      in: path
+      required: true
+      description: Validated adidas model number matching `^[A-Za-z0-9_-]{2,24}$` (no `..`).
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9_-]{2,24}$"
+        example: "12345"
+
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          example: ok
+
+    Breadcrumb:
+      type: object
+      properties:
+        text:
+          type: string
+        link:
+          type: string
+        type:
+          type: string
+
+    TaxonomyItem:
+      type: object
+      properties:
+        productId:
+          type: string
+          example: HB9386
+        modelId:
+          type: string
+        displayName:
+          type: string
+        subTitle:
+          type: string
+        link:
+          type: string
+        division:
+          type: string
+          example: clothing
+        category:
+          type: string
+        sport:
+          type: string
+        price:
+          type: number
+        salePrice:
+          type: number
+        salePercentage:
+          type: string
+        availableSizes:
+          type: array
+          items:
+            type: string
+        ecomTechnologies:
+          type: array
+          items:
+            type: string
+        sustainability:
+          type: array
+          items:
+            type: string
+        genericProductType:
+          type: array
+          items:
+            type: string
+        unisex:
+          type: boolean
+        rating:
+          type: number
+          nullable: true
+        ratingCount:
+          type: integer
+          description: "`-99` is a storefront sentinel for 'no ratings yet' and normalized to `0`."
+        image:
+          type: object
+          properties:
+            src:
+              type: string
+              format: uri
+
+    TaxonomyResponse:
+      type: object
+      properties:
+        breadcrumbs:
+          type: array
+          items:
+            $ref: "#/components/schemas/Breadcrumb"
+        itemList:
+          type: object
+          properties:
+            count:
+              type: integer
+            viewSize:
+              type: integer
+            startIndex:
+              type: integer
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/TaxonomyItem"
+
+    PriceInfo:
+      type: object
+      properties:
+        value:
+          type: number
+        value_no_vat:
+          type: number
+        type:
+          type: string
+
+    DetailResponse:
+      type: object
+      properties:
+        product_id:
+          type: string
+        product_name:
+          type: string
+        product_url:
+          type: string
+        model_number:
+          type: string
+        subtitle:
+          type: string
+        color:
+          type: string
+        total_colors:
+          type: integer
+        category:
+          type: string
+        division:
+          type: string
+        gender:
+          type: string
+          example: M
+        size_category:
+          type: string
+          example: tops
+        plp_url:
+          type: string
+        original_price:
+          type: number
+        display_currency:
+          type: string
+          example: JPY
+        collections:
+          type: array
+          items:
+            type: string
+        product_types:
+          type: array
+          items:
+            type: string
+        sport_ids:
+          type: array
+          items:
+            type: string
+        features:
+          type: array
+          items:
+            description: Polymorphic string or object depending on product payload.
+            oneOf:
+              - type: string
+              - type: object
+        variations:
+          type: array
+          items:
+            type: object
+            properties:
+              sku:
+                type: string
+              size:
+                type: string
+        pricing:
+          type: object
+          properties:
+            info:
+              type: array
+              items:
+                $ref: "#/components/schemas/PriceInfo"
+        description:
+          type: object
+          properties:
+            title:
+              type: string
+            subtitle:
+              type: string
+            text:
+              type: string
+            bullets:
+              type: array
+              items:
+                type: string
+            highlights:
+              type: array
+              items:
+                description: Polymorphic string or object depending on product payload.
+                oneOf:
+                  - type: string
+                  - type: object
+        material_care:
+          type: object
+          properties:
+            care:
+              type: object
+              properties:
+                instructions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                      description:
+                        type: string
+                extra_instructions:
+                  type: array
+                  items:
+                    type: string
+        _embedded:
+          type: object
+          properties:
+            thumbnail_image:
+              type: object
+              properties:
+                href:
+                  type: string
+                  format: uri
+            gallery_media:
+              type: array
+              items:
+                type: object
+                properties:
+                  type:
+                    type: string
+                  small:
+                    type: object
+                    properties:
+                      href:
+                        type: string
+                        format: uri
+                  large:
+                    type: object
+                    properties:
+                      href:
+                        type: string
+                        format: uri
+                  size_and_fit_information:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        product_size:
+                          type: string
+                        model_height:
+                          type: string
+                        model_chest:
+                          type: string
+                        model_waist:
+                          type: string
+
+    AvailabilityResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        availability_status:
+          type: string
+          example: IN_STOCK
+        variation_list:
+          type: array
+          items:
+            type: object
+            properties:
+              sku:
+                type: string
+              size:
+                type: string
+              availability:
+                type: integer
+              availability_status:
+                type: string
+
+    SizeChartResponse:
+      type: object
+      properties:
+        sections:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+                description: "`garment-measurement` (actual product measurements) or `size-guide` (reference table)."
+                example: garment-measurement
+              component:
+                type: object
+                properties:
+                  title:
+                    type: string
+                  table:
+                    type: array
+                    description: Row-oriented matrix populated for `garment-measurement`.
+                    items:
+                      type: array
+                      items:
+                        type: string
+                  items:
+                    type: array
+                    description: Reference sub-tables populated for `size-guide`.
+                    items:
+                      type: object
+                      properties:
+                        title:
+                          type: string
+                        table:
+                          type: array
+                          items:
+                            type: array
+                            items:
+                              type: string
+
+    RecommendationsResponse:
+      type: object
+      properties:
+        total:
+          type: integer
+        _embedded:
+          type: object
+          properties:
+            products:
+              type: array
+              items:
+                type: object
+                properties:
+                  product_id:
+                    type: string
+                  model_number:
+                    type: string
+                  product_name:
+                    type: string
+                  product_url:
+                    type: string
+                  color:
+                    type: string
+                  original_price:
+                    type: number
+                  discount_price:
+                    type: number
+                  display_currency:
+                    type: string
+                  rec_type:
+                    type: string
+                    description: "`ctl` (Complete The Look) or `ymal` (You May Also Like)."
+                    example: ctl
+                  pricing:
+                    type: object
+                    properties:
+                      info:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/PriceInfo"
+                  _embedded:
+                    type: object
+                    properties:
+                      thumbnail_image:
+                        type: object
+                        properties:
+                          href:
+                            type: string
+                            format: uri
+
+    ReviewStatsResponse:
+      type: object
+      properties:
+        total_review_count:
+          type: integer
+        average_overall_rating:
+          type: number
+        overall_rating_range:
+          type: integer
+        recommended_count:
+          type: integer
+        not_recommended_count:
+          type: integer
+        helpful_vote_count:
+          type: integer
+        not_helpful_vote_count:
+          type: integer
+        ratings_averages:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+                example: Fit
+              label:
+                type: string
+              average_rating:
+                type: number
+              value_range:
+                type: integer
+              min_label:
+                type: string
+              mid_label:
+                type: string
+              max_label:
+                type: string
+
+    ReviewsResponse:
+      type: object
+      properties:
+        totalResults:
+          type: integer
+        reviews:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              userNickname:
+                type: string
+              title:
+                type: string
+                nullable: true
+              formattedDate:
+                type: string
+              submissionTime:
+                type: string
+                format: date-time
+              text:
+                type: string
+              isRecommended:
+                type: boolean
+                nullable: true
+              rating:
+                type: integer
+              ratingRange:
+                type: integer
+              locale:
+                type: string
+              color:
+                type: string
+              positiveFeedbackCount:
+                type: integer
+              negativeFeedbackCount:
+                type: integer
+              customQuestions:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    label:
+                      type: string
+                    dimensionLabel:
+                      type: string
+                    value:
+                      type: string
+                    valueLabel:
+                      type: string
+        reviewSummaries:
+          type: object
+          nullable: true
+          properties:
+            summary:
+              type: string

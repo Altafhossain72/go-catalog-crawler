@@ -1,0 +1,9 @@
+bin/
+*.tmp
+*.tmp.xlsx
+.~lock.*
+output/*.wal.jsonl
+output/dead_letters.jsonl
+output/adidas_jp_men_250.jsonl
+.DS_Store
+INTERVIEW_PREP.md
